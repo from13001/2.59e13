@@ -72,6 +72,7 @@ async function ouvrirLiaison() {
   statut('Connecté à ' + device.name);
   boutons(true);
   log('Liaison prête.');
+  try { localStorage.setItem('dernierBoitier', device.name); } catch (e) {}
 }
 
 function surNotification(ev) {
@@ -90,21 +91,31 @@ function surDeconnexion() {
 }
 
 // --- Bouton Connecter ---
+async function choisirAppareil() {
+  device = await navigator.bluetooth.requestDevice({
+    filters: [{ namePrefix: 'XIAO_C6_' }],
+    optionalServices: [SERVICE_UUID]
+  });
+  device.addEventListener('gattserverdisconnected', surDeconnexion);
+  log('Appareil choisi : ' + device.name);
+}
+
 $('btnConnecter').onclick = async () => {
+  voulaitDeconnecter = false;
   try {
-    voulaitDeconnecter = false;
-    if (!device) {
-      device = await navigator.bluetooth.requestDevice({
-        filters: [{ namePrefix: 'XIAO_C6_' }],
-        optionalServices: [SERVICE_UUID]
-      });
-      device.addEventListener('gattserverdisconnected', surDeconnexion);
-      log('Appareil choisi : ' + device.name);
-    }
+    if (!device) await choisirAppareil();
     statut('Connexion...');
-    await ouvrirLiaison();
+    try {
+      await ouvrirLiaison();
+    } catch (e) {
+      // L'appareil mémorisé est peut-être hors de portée ou obsolète : on propose le choix
+      log('Connexion directe impossible (' + e.message + ') : choix de l\'appareil.');
+      await choisirAppareil();
+      await ouvrirLiaison();
+    }
   } catch (e) {
-    statut('Échec : ' + e.message);
+    device = null;   // au prochain appui, on repart de la liste de choix
+    statut('Échec : ' + e.message + ' — appuyez de nouveau sur « Connecter ».');
     log('Erreur : ' + e.name + ' - ' + e.message);
   }
 };
@@ -139,6 +150,57 @@ $('btnDeco').onclick = () => {
   voulaitDeconnecter = true;
   if (device && device.gatt.connected) device.gatt.disconnect();
 };
+
+// --- Connexion automatique au chargement de la page ---
+// Un navigateur ne permet pas d'ouvrir la liste de choix sans un appui de l'utilisateur,
+// mais il peut se reconnecter seul à un boîtier déjà autorisé (getDevices).
+async function connexionAuto() {
+  if (!navigator.bluetooth) return;
+  if (!navigator.bluetooth.getDevices) {
+    log('Connexion automatique indisponible sur ce navigateur : appuyez sur « Connecter ».');
+    return;
+  }
+  try {
+    const connus = (await navigator.bluetooth.getDevices())
+      .filter(d => d.name && d.name.startsWith('XIAO_C6_'));
+    if (connus.length === 0) {
+      log('Aucun boîtier mémorisé : appuyez sur « Connecter » pour en choisir un.');
+      return;
+    }
+    let dernier = null;
+    try { dernier = localStorage.getItem('dernierBoitier'); } catch (e) {}
+    const cible = connus.find(d => d.name === dernier) || (connus.length === 1 ? connus[0] : null);
+    if (!cible) {
+      log('Plusieurs boîtiers mémorisés : appuyez sur « Connecter » pour choisir.');
+      return;
+    }
+    device = cible;
+    device.addEventListener('gattserverdisconnected', surDeconnexion);
+    statut('Recherche de ' + device.name + '...');
+    log('Connexion automatique à ' + device.name + '...');
+
+    // Attend que le boîtier soit détecté à proximité (10 s maximum)
+    await new Promise((resolve, reject) => {
+      const ctrl = new AbortController();
+      const minuteur = setTimeout(() => {
+        ctrl.abort();
+        reject(new Error('boîtier non détecté à proximité'));
+      }, 10000);
+      device.addEventListener('advertisementreceived', () => {
+        clearTimeout(minuteur);
+        ctrl.abort();
+        resolve();
+      }, { once: true });
+      device.watchAdvertisements({ signal: ctrl.signal }).catch(reject);
+    });
+
+    await ouvrirLiaison();
+  } catch (e) {
+    log('Connexion automatique impossible : ' + e.message);
+    statut('Non connecté — appuyez sur « Connecter ».');
+  }
+}
+connexionAuto();
 </script>
 </body>
 </html>
