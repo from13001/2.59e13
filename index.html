@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pilotage XIAO</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 480px; margin-inline: auto; }
+  h1 { font-size: 1.3rem; }
+  button { width: 100%; padding: 16px; margin: 6px 0; font-size: 1.1rem; border-radius: 12px; border: 1px solid #888; }
+  button:disabled { opacity: .4; }
+  #statut { padding: 10px 12px; border-radius: 10px; background: #8883; margin: 10px 0; }
+  #journal { font: 12px/1.4 monospace; white-space: pre-wrap; background: #8882; padding: 10px; border-radius: 10px; min-height: 120px; max-height: 40vh; overflow: auto; }
+  .on  { background: #2e7d32; color: #fff; }
+  .off { background: #555; color: #fff; }
+</style>
+</head>
+<body>
+<h1>Pilotage du boîtier XIAO</h1>
+
+<div id="statut">Non connecté</div>
+
+<button id="btnConnecter">Connecter</button>
+<button id="btnOn"  class="on"  disabled>Allumer la LED</button>
+<button id="btnOff" class="off" disabled>Éteindre la LED</button>
+<button id="btnDeco" disabled>Déconnecter</button>
+
+<h2 style="font-size:1rem">Journal</h2>
+<div id="journal"></div>
+
+<script>
+const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX_UUID      = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // téléphone -> boîtier
+const TX_UUID      = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // boîtier -> téléphone
+
+let device = null, rxChar = null, txChar = null;
+let voulaitDeconnecter = false;
+
+const $ = id => document.getElementById(id);
+const statut = t => { $('statut').textContent = t; };
+function log(t) {
+  const h = new Date().toLocaleTimeString();
+  $('journal').textContent += h + '  ' + t + '\n';
+  $('journal').scrollTop = $('journal').scrollHeight;
+}
+function boutons(connecte) {
+  $('btnOn').disabled = $('btnOff').disabled = $('btnDeco').disabled = !connecte;
+  $('btnConnecter').disabled = connecte;
+}
+const pause = ms => new Promise(r => setTimeout(r, ms));
+
+if (!navigator.bluetooth) {
+  statut('Web Bluetooth indisponible sur ce navigateur (utilisez Chrome sur Android).');
+  $('btnConnecter').disabled = true;
+}
+
+// --- Ouverture de la liaison GATT (réutilisable pour se reconnecter) ---
+async function ouvrirLiaison() {
+  log('Connexion GATT...');
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE_UUID);
+  rxChar = await service.getCharacteristic(RX_UUID);
+  txChar = await service.getCharacteristic(TX_UUID);
+  try {
+    await txChar.startNotifications();
+    txChar.removeEventListener('characteristicvaluechanged', surNotification);
+    txChar.addEventListener('characteristicvaluechanged', surNotification);
+  } catch (e) {
+    log('Notifications non activées : ' + e.message);
+  }
+  statut('Connecté à ' + device.name);
+  boutons(true);
+  log('Liaison prête.');
+}
+
+function surNotification(ev) {
+  log('Boîtier : ' + new TextDecoder().decode(ev.target.value));
+}
+
+function surDeconnexion() {
+  boutons(false);
+  rxChar = txChar = null;
+  if (voulaitDeconnecter) {
+    statut('Déconnecté');
+  } else {
+    statut('Liaison coupée. Appuyez sur « Connecter » (ou envoyez une commande).');
+  }
+  log('Déconnecté' + (voulaitDeconnecter ? '' : ' (coupure)'));
+}
+
+// --- Bouton Connecter ---
+$('btnConnecter').onclick = async () => {
+  try {
+    voulaitDeconnecter = false;
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: 'XIAO_C6_' }],
+        optionalServices: [SERVICE_UUID]
+      });
+      device.addEventListener('gattserverdisconnected', surDeconnexion);
+      log('Appareil choisi : ' + device.name);
+    }
+    statut('Connexion...');
+    await ouvrirLiaison();
+  } catch (e) {
+    statut('Échec : ' + e.message);
+    log('Erreur : ' + e.name + ' - ' + e.message);
+  }
+};
+
+// --- Envoi d'une commande, avec reconnexion automatique ---
+// Le premier envoi déclenche l'appairage (saisie du PIN par Android).
+// Si la liaison se coupe pendant l'appairage, on se reconnecte et on réessaie.
+async function envoyer(caractere) {
+  const donnees = new TextEncoder().encode(caractere);
+  for (let essai = 1; essai <= 3; essai++) {
+    try {
+      if (!device.gatt.connected || !rxChar) {
+        log('Reconnexion (essai ' + essai + ')...');
+        await ouvrirLiaison();
+      }
+      if (rxChar.writeValueWithResponse) await rxChar.writeValueWithResponse(donnees);
+      else await rxChar.writeValue(donnees);
+      log('Commande envoyée : ' + caractere);
+      return;
+    } catch (e) {
+      log('Envoi impossible (essai ' + essai + ') : ' + e.name + ' - ' + e.message);
+      await pause(1500);   // laisse Android terminer l'appairage
+    }
+  }
+  statut('Échec de l\'envoi après 3 essais');
+}
+
+$('btnOn').onclick  = () => envoyer('1');
+$('btnOff').onclick = () => envoyer('0');
+
+$('btnDeco').onclick = () => {
+  voulaitDeconnecter = true;
+  if (device && device.gatt.connected) device.gatt.disconnect();
+};
+</script>
+</body>
+</html>
